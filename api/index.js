@@ -1,8 +1,10 @@
 /* ISP CRM backend (single Vercel Node function).
  * Routes: /api/index?route=<name>
- *   login(POST) | logout | me | meta | stats | sites | site | isps | isp | upload(POST)
+ *   login(POST) | logout | me | meta | stats | sites | site | payments | isps | isp | upload(POST)
+ *   update(POST: stage / dates / status edit) | users | saveuser(POST) | deluser(POST)   (last three: admin only)
  * Database = ONE Excel file (data/crm.xlsx):
- *   - sheet "Login Creds": email, Password  (first 10 rows = 10 users)
+ *   - sheet "Login Creds": email, Password, Role, Projects, Permissions  (first 10 rows = 10 users, see api/edits.js)
+ *   - sheet "Audit Log": who changed what (auto-created)
  *   - every other sheet with header "Project Site No." is a project sheet
  * Excel columns are never renamed or reformatted.
  */
@@ -97,18 +99,24 @@ async function writeMasterBytes(buf, msg) {
   await getDb(true);
 }
 
+const E = require('./edits.js')({ fmt, parseDate, aoaOf, readWb, readMasterBytes, writeMasterBytes, MAX_USERS });
+
 /* ------------------------------------------------ parsing */
 function parse(buf) {
   const wb = readWb(buf);
   const users = [], projects = {}, cols = [], rows = [];
+  let audit = [];
   for (const name of wb.SheetNames) {
     const aoa = aoaOf(wb.Sheets[name]);
     if (!aoa.length) continue;
     let h = aoa[0].map(x => String(x ?? '').trim());
+    if (name.trim().toLowerCase() === 'audit log') {
+      audit = aoa.slice(1).filter(r => r[0] !== '' && r[0] != null).slice(-200).reverse()
+        .map(r => ({ t: String(r[0]), u: String(r[1] ?? ''), a: String(r[2] ?? ''), d: String(r[3] ?? '') }));
+      continue;
+    }
     if (name.trim().toLowerCase() === LOGIN_SHEET || (h[0] || '').toLowerCase() === 'email') {
-      for (const r of aoa.slice(1)) {
-        if (r[0] !== '' && r[0] != null && users.length < MAX_USERS) users.push({ email: String(r[0]).trim(), password: String(r[1] ?? '') });
-      }
+      users.push(...E.usersFromAoa(aoa, MAX_USERS - users.length));
       continue;
     }
     if (!h.includes('Project Site No.')) continue;
@@ -145,7 +153,7 @@ function parse(buf) {
     r._sg = stageGroup(r['Project Stage']);
     if (!isps.has(op)) isps.set(op, []);
     isps.get(op).push(idx);
-    r._blob = cols.filter(c => c !== 'Installation Address (Street)').map(c => r[c] ?? '').join(' ').toLowerCase();
+    r._blob = cols.filter(c => c !== 'Installation Address (Street)' && c !== 'Password').map(c => r[c] ?? '').join(' ').toLowerCase();
   });
   for (const s of sites.values()) {
     s.blob = [s.id, s.name, s.city, s.state, s.address, ...s.blob].map(x => x ?? '').join(' ').toLowerCase();
@@ -154,7 +162,7 @@ function parse(buf) {
     s.sg = c.live ? 'live' : Object.keys(c).sort((a, b) => c[b] - c[a])[0] || 'pipeline';
     s.stage = Object.keys(lab).sort((a, b) => lab[b] - lab[a])[0] || '';
   }
-  return { users, projects, cols, rows, sites, isps };
+  return { users, projects, cols, rows, sites, isps, audit };
 }
 
 /* ------------------------------------------------ auth */
@@ -222,18 +230,35 @@ function mergeUpload(masterBuf, upBuf, sheetChoice, commit) {
 }
 
 /* ------------------------------------------------ routes */
-function pubRow(r, cols) {
+function pubRow(r, cols, ctx) {
   const d = {};
   cols.forEach(c => { d[c] = r[c] ?? ''; });
-  d._sheet = r._sheet; d._days = r._days; d._sg = r._sg;
+  d._sheet = r._sheet; d._row = r._row; d._days = r._days; d._sg = r._sg;
+  if (!ctx.pw) { d._pwH = !!d['Password']; d['Password'] = ''; }
   d.Ageing = r._days === null ? '' : r._days;
   if (r._isp.toLowerCase().includes('airtel')) { [d._dsl, d._ll] = airtelExtra(r); }
   return d;
 }
+/* per-user view: only the projects (Excel tabs) this user may access */
+function scoped(db, allow) {
+  if (!allow) return db;
+  const key = [...allow].sort().join('\u0001');
+  db._v = db._v || {};
+  if (db._v[key]) return db._v[key];
+  const rows = [], remap = new Map();
+  db.rows.forEach((r, i) => { if (allow.has(r._sheet)) { remap.set(i, rows.length); rows.push(r); } });
+  const sites = new Map();
+  for (const [k, s] of db.sites) if (allow.has(s.sheet)) sites.set(k, { ...s, rows: s.rows.map(i => remap.get(i)) });
+  const isps = new Map();
+  for (const [k, v] of db.isps) { const x = v.filter(i => remap.has(i)).map(i => remap.get(i)); if (x.length) isps.set(k, x); }
+  const projects = {};
+  for (const p of Object.keys(db.projects)) if (allow.has(p)) projects[p] = db.projects[p];
+  return (db._v[key] = { ...db, rows, sites, isps, projects });
+}
 const R = {
   meta: (db) => ({ projects: db.projects, cols: db.cols, users: db.users.length,
     states: [...new Set([...db.sites.values()].map(s => s.state).filter(Boolean))].sort(),
-    storage: storageMode(), capacity: 10000, sites: db.sites.size }),
+    storage: storageMode(), capacity: 10000, sites: db.sites.size, stages: E.STAGES, statuses: E.STATUSES }),
   stats: (db) => {
     const st = {}; db.rows.forEach(r => { st[r.Status || ''] = (st[r.Status || ''] || 0) + 1; });
     const act = db.rows.filter(r => r.Status === 'Active' && r._days !== null);
@@ -269,19 +294,19 @@ const R = {
           count: rows.length, status: sc, isps: [...new Set(rows.map(r => r._isp))].sort() };
       }) };
   },
-  site: (db, q) => {
+  site: (db, q, ctx) => {
     const s = db.sites.get(q.sheet + '\u0000' + q.id);
     if (!s) return { error: 'site nahi mila' };
-    return { id: s.id, sheet: s.sheet, name: s.name, address: s.address, stage: s.stage, sg: s.sg, rows: s.rows.map(i => pubRow(db.rows[i], db.cols)) };
+    return { id: s.id, sheet: s.sheet, name: s.name, address: s.address, stage: s.stage, sg: s.sg, rows: s.rows.map(i => pubRow(db.rows[i], db.cols, ctx)) };
   },
-  payments: (db, q) => {
+  payments: (db, q, ctx) => {
     const terms = (q.q || '').toLowerCase().split(/\s+/).filter(Boolean);
     const defs = [[1, 'Expiring tomorrow'], [3, 'Expiring in 3 days'], [5, 'Expiring in 5 days']];
     return { buckets: defs.map(([days, label]) => {
       const rows = db.rows.filter(r => r.Status === 'Active' && r._sg !== 'closure' && r._days === days
         && (!q.project || r._sheet === q.project) && terms.every(t => r._blob.includes(t)));
       return { days, label, total: rows.length, amount: Math.round(rows.reduce((a, r) => a + (Number(r['Amount With GST']) || 0), 0)),
-        items: rows.slice(0, 300).map(r => pubRow(r, db.cols)) };
+        items: rows.slice(0, 300).map(r => pubRow(r, db.cols, ctx)) };
     }) };
   },
   isps: (db, q) => {
@@ -290,13 +315,13 @@ const R = {
       .map(([name, v]) => ({ name, count: v.length, active: v.filter(i => db.rows[i].Status === 'Active').length }))
       .sort((a, b) => b.count - a.count) };
   },
-  isp: (db, q) => {
+  isp: (db, q, ctx) => {
     const name = q.name || '', terms = (q.q || '').toLowerCase().split(/\s+/).filter(Boolean);
     let rows = (db.isps.get(name) || []).map(i => db.rows[i]).filter(r => (!q.status || r.Status === q.status) && terms.every(t => r._blob.includes(t)));
     if (q.sort === 'expiry') rows.sort((a, b) => (a._days === null) - (b._days === null) || (a._days ?? 0) - (b._days ?? 0));
     const page = Math.max(1, parseInt(q.page) || 1), total = rows.length;
     return { name, airtel: name.toLowerCase().includes('airtel'), total, page, pages: Math.max(1, Math.ceil(total / ISP_PAGE)), cols: db.cols,
-      items: rows.slice((page - 1) * ISP_PAGE, page * ISP_PAGE).map(r => pubRow(r, db.cols)) };
+      items: rows.slice((page - 1) * ISP_PAGE, page * ISP_PAGE).map(r => pubRow(r, db.cols, ctx)) };
   },
 };
 
@@ -332,10 +357,33 @@ module.exports = async function handler(req, res) {
     }
     if (name === 'logout') return send(res, { ok: true }, 200, cookieStr('', 0));
     const m = /(?:^|;\s*)crm_session=([^;]*)/.exec(req.headers.cookie || '');
-    const me = m ? checkToken(m[1]) : null;
-    if (name === 'me') return send(res, { email: me, storage: storageMode() }, me ? 200 : 401);
-    if (!me) return send(res, { error: 'login required' }, 401);
+    const tok = m ? checkToken(m[1]) : null;
+    const db0 = tok ? await getDb() : null;
+    const user = tok ? db0.users.find(x => x.email.toLowerCase() === tok.toLowerCase()) : null;
+    if (name === 'me') return send(res, user ? { email: user.email, role: user.role, perms: E.effPerms(user), projects: user.role === 'admin' ? '*' : user.projects, storage: storageMode() } : { email: null }, user ? 200 : 401);
+    if (!user) return send(res, { error: 'login required' }, 401);
+    const allow = E.allowOf(user), ctx = { pw: E.can(user, 'passwords') };
+    if (name === 'users' || name === 'saveuser' || name === 'deluser') {
+      if (user.role !== 'admin') return send(res, { error: 'Ye sirf admin ke liye hai' }, 403);
+      if (name === 'users') return send(res, { max: MAX_USERS, perms: E.PERMS, projects: Object.keys(db0.projects), users: db0.users.map(E.adminUser), audit: db0.audit });
+      if (req.method !== 'POST') return send(res, { error: 'POST only' }, 405);
+      const d = JSON.parse((await readBody(req)).toString() || '{}');
+      return send(res, await E.userOp(name === 'deluser' ? 'delete' : 'save', d, user.email));
+    }
+    if (name === 'update' && req.method === 'POST') {
+      if (!E.can(user, 'edit')) return send(res, { error: 'Aapko edit karne ka access nahi hai' }, 403);
+      const d = JSON.parse((await readBody(req)).toString() || '{}');
+      const sdb = scoped(db0, allow), site = sdb.sites.get(String(d.sheet) + '\u0000' + String(d.site));
+      if (!site) return send(res, { error: 'Site nahi mili ya is project ka access nahi hai' }, 404);
+      const all = site.rows.map(i => sdb.rows[i]);
+      const nums = d.rows === 'all' ? all.map(r => r._row) : (Array.isArray(d.rows) ? d.rows.map(Number) : []);
+      if (!nums.length || nums.some(n => !all.some(r => r._row === n))) return send(res, { error: 'Rows galat hain, page refresh karo' }, 400);
+      const changes = E.cleanChanges(d.changes, db0);
+      if (!Object.keys(changes).length) return send(res, { error: 'Kuch change nahi hua' }, 400);
+      return send(res, await E.updateSite(site.sheet, site.id, nums, changes, user.email));
+    }
     if (name === 'upload' && req.method === 'POST') {
+      if (!E.can(user, 'upload') || allow) return send(res, { error: 'Upload ke liye upload-right aur sab projects ka access chahiye' }, 403);
       const data = await readBody(req);
       if (!data.length) return send(res, { error: 'file empty' }, 400);
       const dry = q.dry === '1';
@@ -345,8 +393,8 @@ module.exports = async function handler(req, res) {
       return send(res, { dry, added, summary });
     }
     if (!R[name]) return send(res, { error: 'unknown route' }, 404);
-    return send(res, R[name](await getDb(), q));
+    return send(res, R[name](scoped(await getDb(), allow), q, ctx));
   } catch (e) {
-    send(res, { error: String(e.message || e) }, 500);
+    send(res, { error: String(e.message || e) }, e.status || 500);
   }
 };

@@ -31,7 +31,10 @@ async function boot() {
   ME = await me.json();
   META = await api('meta');
   $('#login').classList.add('hidden'); $('#app').classList.remove('hidden');
-  $('#whoEmail').textContent = ME.email; $('#avatar').textContent = ME.email[0];
+  $('#whoEmail').textContent = ME.email; $('#avatar').textContent = ME.email[0]; $('#whoRole').textContent = ME.role === 'admin' ? 'Admin' : 'User';
+  const isAdm = ME.role === 'admin';
+  $('#navAdmin').classList.toggle('hidden', !isAdm); $('#lblAdmin').classList.toggle('hidden', !isAdm);
+  $('#navUpload').classList.toggle('hidden', !(can('upload') && ME.projects === '*'));
   $('#storage').className = 'chip ' + (ME.storage === 'github' ? 'g' : 'o');
   $('#storage').textContent = ME.storage === 'github' ? 'Synced: GitHub' : 'Local file mode';
   refreshBadge();
@@ -45,11 +48,11 @@ async function refreshBadge() {
 }
 
 /* ---------- router ---------- */
-const views = { dashboard, sites, payments, isp, upload };
-const TITLES = { dashboard: 'Dashboard', sites: 'Sites', payments: 'Payments', isp: 'ISP Connections', upload: 'Upload Excel' };
+const views = { dashboard, sites, payments, isp, upload, admin };
+const TITLES = { dashboard: 'Dashboard', sites: 'Sites', payments: 'Payments', isp: 'ISP Connections', upload: 'Upload Excel', admin: 'Admin panel' };
 function router() {
   const name = (location.hash.replace('#/', '') || 'dashboard').split('?')[0];
-  const v = views[name] ? name : 'dashboard';
+  const v = views[name] && (name !== 'admin' || ME.role === 'admin') ? name : 'dashboard';
   document.querySelectorAll('[data-nav]').forEach(a => a.classList.toggle('on', a.dataset.nav === v));
   $('#crumb').innerHTML = `Main Menu / <b>${TITLES[v]}</b>`;
   $('#view').innerHTML = '<div class="empty">Loading…</div>';
@@ -63,7 +66,7 @@ function ageBadge(d) {
   const c = d < 0 ? 'r' : d <= 1 ? 'r2' : d <= 5 ? 'o' : 'g';
   return `<span class="age ${c}" title="${d < 0 ? 'Expired ' + (-d) + ' day(s) ago' : d === 0 ? 'Expires today' : d + ' day(s) left'}">${d}d</span>`;
 }
-function pwCell(v) { return v ? `<span class="pw mono" data-v="${esc(v)}" title="click to show / copy">••••••</span>` : '—'; }
+function pwCell(v, h) { if (h) return '<span class="muted" title="Admin ne password access nahi diya">🔒 hidden</span>'; return v ? `<span class="pw mono" data-v="${esc(v)}" title="click to show / copy">••••••</span>` : '—'; }
 document.addEventListener('click', e => {
   const p = e.target.closest('.pw'); if (!p) return;
   e.stopPropagation();
@@ -186,34 +189,44 @@ function expCell(r) {
   if (d === null || d === undefined) return t;
   return `<span class="${d < 0 ? 'exp-r' : d <= 7 ? 'exp-o' : ''}">${t}</span>`;
 }
-async function openSite(sheet, id) {
+async function openSite(sheet, id, focusRow) {
+  const wasOpen = !$('#modal').classList.contains('hidden'), prev = $('#modalCard').scrollTop;
   $('#modal').classList.remove('hidden'); document.body.style.overflow = 'hidden';
-  $('#modalCard').innerHTML = '<div class="empty">Loading…</div>';
-  const d = await api('site', { sheet, id });
+  if (!wasOpen) $('#modalCard').innerHTML = '<div class="empty">Loading…</div>';
+  let d;
+  try { d = await api('site', { sheet, id }); if (d.error) throw new Error(d.error); }
+  catch (e) { if (e.message !== 'login') $('#modalCard').innerHTML = `<div class="empty">${esc(e.message)}<br><br><button class="btn" onclick="closeModal()">Close</button></div>`; return; }
   const cols = [...META.cols, 'Ageing'];
-  const act = d.rows.filter(r => r.Status === 'Active').length;
+  const act = d.rows.filter(r => r.Status === 'Active').length, ed = can('edit');
   $('#modalCard').innerHTML = `
   <div class="m-head"><div><h2>${esc(d.name)}</h2>
     <div class="muted">${esc(d.id)} · ${esc(d.sheet)}</div></div>
-    <div style="display:flex;gap:10px;align-items:flex-start">${chip(d.stage || d.sg, sgCls(d.sg))}<button class="x" onclick="closeModal()" aria-label="Close">×</button></div></div>
+    <div style="display:flex;gap:10px;align-items:flex-start">${chip(d.stage || d.sg, sgCls(d.sg))}${ed ? '<button class="btn sm" id="stgBtn" style="margin-top:-3px">Change stage</button>' : ''}<button class="x" onclick="closeModal()" aria-label="Close">×</button></div></div>
+  ${ed ? stagePanelHtml(d) : ''}
   <div class="m-body">
     <p style="margin:14px 0 0">${esc(d.address)}</p>
     <div class="m-sum">${chip(d.rows.length + ' connection' + (d.rows.length > 1 ? 's' : ''), 'plain')}${chip(act + ' active', 'g')}</div>
     ${d.rows.map(r => `<div class="conn"><div class="conn-h"><b>${esc(r['Operator: Account Name']) || '(No ISP)'}</b>
-      <div style="display:flex;gap:6px;align-items:center">${ageBadge(r.Ageing)} ${chip(r['Connection Type'], 'plain')} ${chip(r['Status'], statusCls(r['Status']))}</div></div>
+      <div style="display:flex;gap:6px;align-items:center">${ageBadge(r.Ageing)} ${chip(r['Connection Type'], 'plain')} ${chip(r['Project Stage'], sgCls(r._sg))} ${chip(r['Status'], statusCls(r['Status']))}</div></div>
       <div class="conn-b">
         <div class="kv"><small>Plan</small><div>${esc(r['Plan Name']) || '—'}</div></div>
         <div class="kv"><small>Amount With GST</small><div>${esc(r['Amount With GST'])}</div></div>
         <div class="kv"><small>Plan start → expiry</small><div>${esc(r['Plan Start Date']) || '—'} → ${expCell(r)}</div></div>
         <div class="kv"><small>Payment date</small><div>${esc(r['Payment Date']) || '—'}</div></div>
         <div class="kv"><small>ID / Username</small><div class="mono">${esc(r['Username']) || '—'}</div></div>
-        <div class="kv"><small>Password</small><div>${pwCell(r['Password'])}</div></div>
+        <div class="kv"><small>Password</small><div>${pwCell(r['Password'], r._pwH)}</div></div>
         ${r._dsl !== undefined ? `<div class="kv"><small>DSL / Modem ID (Airtel)</small><div>${r._dsl ? `<span class="dsl mono">${esc(r._dsl)}</span>` : '—'}</div></div><div class="kv"><small>Landline (LL)</small><div class="mono">${esc(r._ll) || '—'}</div></div>` : ''}
+        ${connBtns(r)}
         <details><summary>All columns</summary><div class="all">${cols.map(c => `<div class="kv"><small>${esc(c)}</small><div>${esc(r[c]) || '—'}</div></div>`).join('')}</div></details>
       </div></div>`).join('')}
   </div>`;
+  $('#modalCard').scrollTop = wasOpen ? prev : 0;
+  wireEdit(d, focusRow);
 }
-function closeModal() { $('#modal').classList.add('hidden'); document.body.style.overflow = ''; }
+function closeModal() {
+  $('#modal').classList.add('hidden'); document.body.style.overflow = '';
+  if (DIRTY) { DIRTY = false; refreshBadge(); router(); }   // show saved changes in the page behind
+}
 window.closeModal = closeModal;
 $('.modal-bg').onclick = closeModal;
 document.addEventListener('keydown', e => e.key === 'Escape' && closeModal());
@@ -236,14 +249,15 @@ async function loadPay() {
     ${chip('Ageing ' + b.days, tagc[i] + ' plain').replace('class="chip', 'class="tag chip')}<small>${b.label}</small><b>${b.total}</b><small>${inr(b.amount)} due</small></div>`).join('')}</div>
   ${d.buckets.filter(b => !PQ.only || b.days === PQ.only).map((b, i) => `
     <div class="sec-h">${b.label} ${chip(b.total + ' connections', 'plain')} <span class="muted" style="font-weight:400">${inr(b.amount)}</span></div>
-    <div class="tablewrap"><table><thead><tr><th>Site</th><th>ISP</th><th>Plan</th><th>Expiry</th><th>Ageing</th><th>Last payment</th><th>Amount (GST)</th><th>ISP support</th></tr></thead><tbody>
+    <div class="tablewrap"><table><thead><tr><th>Site</th><th>ISP</th><th>Plan</th><th>Expiry</th><th>Ageing</th><th>Last payment</th><th>Amount (GST)</th><th>ISP support</th>${can('edit') ? '<th></th>' : ''}</tr></thead><tbody>
     ${b.items.map(r => `<tr class="row" data-sheet="${esc(r._sheet)}" data-id="${esc(r['Project Site No.'])}">
       <td><b>${esc(r['Site Name'])}</b><div class="muted mono">${esc(r['Project Site No.'])} · ${esc(r._sheet)}</div></td>
       <td>${esc(r['Operator: Account Name'])}</td><td>${esc(r['Plan Name'])}</td><td>${esc(r['Plan Expiry Date'])}</td><td>${ageBadge(r.Ageing)}</td>
-      <td>${esc(r['Payment Date']) || '—'}</td><td>${inr(r['Amount With GST'])}</td><td class="mono">${esc(r['Operator Support - Contact No.']) || '—'}</td></tr>`).join('') || '<tr><td colspan="8" class="empty">Is din koi payment due nahi</td></tr>'}
+      <td>${esc(r['Payment Date']) || '—'}</td><td>${inr(r['Amount With GST'])}</td><td class="mono">${esc(r['Operator Support - Contact No.']) || '—'}</td>${can('edit') ? `<td><button class="btn sm" data-renew="${r._row}">Renew</button></td>` : ''}</tr>`).join('') || '<tr><td colspan="9" class="empty">Is din koi payment due nahi</td></tr>'}
     </tbody></table></div>`).join('')}`;
   document.querySelectorAll('.tile').forEach(t => t.onclick = () => { const k = +t.dataset.d; PQ.only = PQ.only === k ? 0 : k; loadPay(); });
   document.querySelectorAll('#pres tr.row').forEach(tr => tr.onclick = () => openSite(tr.dataset.sheet, tr.dataset.id));
+  document.querySelectorAll('#pres [data-renew]').forEach(b => b.onclick = e => { e.stopPropagation(); const tr = b.closest('tr'); openSite(tr.dataset.sheet, tr.dataset.id, +b.dataset.renew); });
 }
 
 /* ---------- ISP ---------- */
@@ -278,7 +292,7 @@ async function loadIsp() {
   <tbody>${d.items.map(r => `<tr class="row" data-sheet="${esc(r._sheet)}" data-id="${esc(r['Project Site No.'])}">
     <td><b>${esc(r['Site Name'])}</b><div class="muted mono">${esc(r['Project Site No.'])}</div></td>
     <td>${esc(r['Operator: Account Name'])}</td><td>${esc(r['Plan Name'])}</td><td>${esc(r['Plan Start Date'])}</td><td>${expCell(r)}</td><td>${ageBadge(r.Ageing)}</td><td>${esc(r['Payment Date'])}</td>
-    <td class="mono">${esc(r['Username'])}</td><td>${pwCell(r['Password'])}</td>
+    <td class="mono">${esc(r['Username'])}</td><td>${pwCell(r['Password'], r._pwH)}</td>
     ${dsl ? `<td>${r._dsl ? `<span class="dsl mono">${esc(r._dsl)}</span>` : ''}</td><td class="mono">${esc(r._ll)}</td>` : ''}
     <td>${chip(r['Status'], statusCls(r['Status']))}</td></tr>`).join('') || '<tr><td colspan="12" class="empty">No rows</td></tr>'}</tbody></table></div>
   ${pager(d, p => { IQ.page = p; loadIsp(); }, 'connections')}`;
