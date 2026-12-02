@@ -35,8 +35,8 @@ async function boot() {
   const isAdm = ME.role === 'admin';
   $('#navAdmin').classList.toggle('hidden', !isAdm); $('#lblAdmin').classList.toggle('hidden', !isAdm);
   $('#navUpload').classList.toggle('hidden', !(can('upload') && ME.projects === '*'));
-  $('#storage').className = 'chip ' + (ME.storage === 'github' ? 'g' : 'o');
-  $('#storage').textContent = ME.storage === 'github' ? 'Synced: GitHub' : 'Local file mode';
+  const [sc, st] = { sheets: ['g', 'Google Sheets'], github: ['g', 'Synced: GitHub'] }[ME.storage] || ['o', 'Local file mode'];
+  $('#storage').className = 'chip ' + sc; $('#storage').textContent = st;
   refreshBadge();
   router();
 }
@@ -189,12 +189,12 @@ function expCell(r) {
   if (d === null || d === undefined) return t;
   return `<span class="${d < 0 ? 'exp-r' : d <= 7 ? 'exp-o' : ''}">${t}</span>`;
 }
-async function openSite(sheet, id, focusRow) {
+async function openSite(sheet, id, focusRow, pre) {
   const wasOpen = !$('#modal').classList.contains('hidden'), prev = $('#modalCard').scrollTop;
   $('#modal').classList.remove('hidden'); document.body.style.overflow = 'hidden';
   if (!wasOpen) $('#modalCard').innerHTML = '<div class="empty">Loading…</div>';
   let d;
-  try { d = await api('site', { sheet, id }); if (d.error) throw new Error(d.error); }
+  try { d = pre || await api('site', { sheet, id }); if (d.error) throw new Error(d.error); }
   catch (e) { if (e.message !== 'login') $('#modalCard').innerHTML = `<div class="empty">${esc(e.message)}<br><br><button class="btn" onclick="closeModal()">Close</button></div>`; return; }
   const cols = [...META.cols, 'Ageing'];
   const act = d.rows.filter(r => r.Status === 'Active').length, ed = can('edit');

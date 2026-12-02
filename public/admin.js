@@ -37,10 +37,11 @@ const connBtns = r => can('edit')
   : '';
 
 async function saveEdit(d, body, errEl) {
-  try { await post('update', { sheet: d.sheet, site: d.id, ...body }); }
+  let res;
+  try { res = await post('update', { sheet: d.sheet, site: d.id, ...body }); }
   catch (e) { if (e.message === 'login') return; if (errEl) errEl.textContent = e.message; else toast(e.message, true); return; }
   DIRTY = true; toast('Saved ✓');
-  await openSite(d.sheet, d.id);
+  await openSite(d.sheet, d.id, undefined, res.site);   // server sends the fresh site back, so we show exactly what was saved
 }
 
 function rowForm(r, mode) {

@@ -2,7 +2,10 @@
  * Routes: /api/index?route=<name>
  *   login(POST) | logout | me | meta | stats | sites | site | payments | isps | isp | upload(POST)
  *   update(POST: stage / dates / status edit) | users | saveuser(POST) | deluser(POST)   (last three: admin only)
- * Database = ONE Excel file (data/crm.xlsx):
+ * Database (see api/store.js):
+ *   PRODUCTION = Google Sheet (env GOOGLE_SHEET_ID + GOOGLE_SERVICE_ACCOUNT), edits write single cells, nothing gets erased.
+ *   localhost  = data/crm.xlsx.   (legacy: GitHub commit mode if GITHUB_TOKEN + GITHUB_REPO are set)
+ * Same layout in all of them, one tab per project:
  *   - sheet "Login Creds": email, Password, Role, Projects, Permissions  (first 10 rows = 10 users, see api/edits.js)
  *   - sheet "Audit Log": who changed what (auto-created)
  *   - every other sheet with header "Project Site No." is a project sheet
@@ -12,6 +15,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const XLSX = require('xlsx');
+const { xlsxStore, gsStore } = require('./store.js');
 
 const ROOT = path.join(__dirname, '..');
 const DATA_PATH = process.env.DATA_PATH || 'data/crm.xlsx';
@@ -22,10 +26,14 @@ const SECRET = process.env.SESSION_SECRET || 'dev-secret-change-me';
 const GH_TOKEN = process.env.GITHUB_TOKEN || '';
 const GH_REPO = process.env.GITHUB_REPO || '';
 const GH_BRANCH = process.env.GITHUB_BRANCH || 'main';
+const GS_ID = (process.env.GOOGLE_SHEET_ID || '').trim();
+const GS_FILE = process.env.GOOGLE_SERVICE_ACCOUNT_FILE || '';      // localhost convenience: path to the downloaded key .json
+let GS_CRED = process.env.GOOGLE_SERVICE_ACCOUNT || '';
+if (!GS_CRED && GS_FILE) { try { GS_CRED = fs.readFileSync(path.resolve(path.join(__dirname, '..'), GS_FILE), 'utf8'); } catch {} }
 const ON_VERCEL = !!process.env.VERCEL;
 const SESSION_DAYS = 7, SITE_PAGE = 36, ISP_PAGE = 50;
 
-const STATE = { t: 0, etag: null, mtime: null, db: null };
+const STATE = { t: 0, etag: null, mtime: null, db: null, ver: -1 };
 
 /* ------------------------------------------------ helpers */
 const pad = n => String(n).padStart(2, '0');
@@ -53,7 +61,7 @@ const aoaOf = ws => XLSX.utils.sheet_to_json(ws, { header: 1, defval: '', raw: t
 const readWb = buf => XLSX.read(buf, { type: 'buffer', cellDates: true });
 
 /* ------------------------------------------------ storage */
-const storageMode = () => (GH_TOKEN && GH_REPO ? 'github' : 'local');
+const storageMode = () => (GS_ID ? 'sheets' : GH_TOKEN && GH_REPO ? 'github' : 'local');
 const ghUrl = () => `https://api.github.com/repos/${GH_REPO}/contents/${DATA_PATH.split('/').map(encodeURIComponent).join('/')}`;
 async function gh(method, url, body, accept, etag) {
   const headers = { Authorization: 'Bearer ' + GH_TOKEN, Accept: accept || 'application/vnd.github+json', 'User-Agent': 'isp-crm' };
@@ -63,6 +71,12 @@ async function gh(method, url, body, accept, etag) {
 }
 
 async function getDb(force) {
+  if (storeErr) throw storeErr;
+  if (storageMode() === 'sheets') {
+    const sheets = await store.getSheets(force);
+    if (!STATE.db || STATE.ver !== store.version) { STATE.db = parseSheets(sheets); STATE.ver = store.version; }
+    return STATE.db;
+  }
   if (storageMode() === 'github') {
     if (STATE.db && !force && Date.now() - STATE.t < 15000) return STATE.db;
     const r = await gh('GET', `${ghUrl()}?ref=${GH_BRANCH}`, null, 'application/vnd.github.raw+json', force ? null : STATE.etag);
@@ -99,15 +113,22 @@ async function writeMasterBytes(buf, msg) {
   await getDb(true);
 }
 
-const E = require('./edits.js')({ fmt, parseDate, aoaOf, readWb, readMasterBytes, writeMasterBytes, MAX_USERS });
+let store = null, storeErr = null;
+try {
+  store = storageMode() === 'sheets'
+    ? gsStore({ sheetId: GS_ID, credential: GS_CRED, base: process.env.GOOGLE_SHEETS_BASE })
+    : xlsxStore({ XLSX, readWb, aoaOf, readMasterBytes, writeMasterBytes });
+} catch (e) { storeErr = e; }
+const storeFacade = { transaction: (...a) => (storeErr ? Promise.reject(storeErr) : store.transaction(...a)) };
+const E = require('./edits.js')({ store: storeFacade, fmt, parseDate, MAX_USERS });
 
 /* ------------------------------------------------ parsing */
-function parse(buf) {
-  const wb = readWb(buf);
+const sheetsOf = wb => wb.SheetNames.map(name => ({ name, aoa: aoaOf(wb.Sheets[name]) }));
+const parse = buf => parseSheets(sheetsOf(readWb(buf)));
+function parseSheets(sheets) {
   const users = [], projects = {}, cols = [], rows = [];
   let audit = [];
-  for (const name of wb.SheetNames) {
-    const aoa = aoaOf(wb.Sheets[name]);
+  for (const { name, aoa } of sheets) {
     if (!aoa.length) continue;
     let h = aoa[0].map(x => String(x ?? '').trim());
     if (name.trim().toLowerCase() === 'audit log') {
@@ -184,17 +205,17 @@ function checkToken(tok) {
 const safeEq = (a, b) => { const x = Buffer.from(a), y = Buffer.from(b); return x.length === y.length && crypto.timingSafeEqual(x, y); };
 
 /* ------------------------------------------------ upload merge */
-function mergeUpload(masterBuf, upBuf, sheetChoice, commit) {
-  const wb = readWb(masterBuf), up = readWb(upBuf);
-  const proj = {};
-  for (const n of wb.SheetNames) {
+/* `book` = Map(tab name -> rows). Works out what to append where; nothing is modified.
+ * Returns { summary, plan: [{ target, created, header, rows }] } */
+function planUpload(book0, upBuf, sheetChoice) {
+  const bk = new Map(book0), up = readWb(upBuf), proj = {};
+  for (const [n, a] of bk) {
     if (n.trim().toLowerCase() === LOGIN_SHEET) continue;
-    const a = aoaOf(wb.Sheets[n]);
-    if (a.length && String(a[0][0] ?? '').trim() === 'Project Site No.') proj[n.toLowerCase()] = n;
+    if (a.length && (a[0] || []).some(x => String(x ?? '').trim() === 'Project Site No.')) proj[n.toLowerCase()] = n;
   }
   let canon = null;
-  for (const k in proj) { canon = aoaOf(wb.Sheets[proj[k]])[0]; break; }
-  const summary = [], existing = {};
+  for (const k in proj) { canon = bk.get(proj[k])[0]; break; }
+  const summary = [], existing = {}, plans = new Map();
   for (const un of up.SheetNames) {
     const ua = aoaOf(up.Sheets[un]);
     if (!ua.length) continue;
@@ -206,13 +227,13 @@ function mergeUpload(masterBuf, upBuf, sheetChoice, commit) {
     if (!target && proj[un.toLowerCase()]) target = proj[un.toLowerCase()];
     let created = false;
     if (!target) {
-      const title = (sheetChoice && sheetChoice !== 'auto' ? sheetChoice : un).slice(0, 31);
-      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([canon || uh.filter(Boolean)]), title);
+      const title = (sheetChoice && sheetChoice !== 'auto' ? sheetChoice : un).slice(0, 31), header = canon || uh.filter(Boolean);
+      bk.set(title, [header]); plans.set(title, { target: title, created: true, header, rows: [] });
       target = title; proj[title.toLowerCase()] = title; created = true;
     }
-    const ta = aoaOf(wb.Sheets[target]);
+    const ta = bk.get(target);
     const th = ta[0].map(x => String(x ?? '').trim());
-    if (!existing[target]) existing[target] = new Set(ta.slice(1).map(r => th.map((_, i) => norm(r[i])).join('\u0001')));
+    if (!existing[target]) existing[target] = new Set(ta.slice(1).map(r => th.map((_, i) => norm((r || [])[i])).join('\u0001')));
     const seen = existing[target];
     const pos = {}; uh.forEach((c, i) => { if (c) pos[c] = i; });
     let added = 0, dup = 0; const out = [];
@@ -223,8 +244,18 @@ function mergeUpload(masterBuf, upBuf, sheetChoice, commit) {
       if (seen.has(key)) { dup++; continue; }
       seen.add(key); added++; out.push(row);
     }
-    if (commit && out.length) XLSX.utils.sheet_add_aoa(wb.Sheets[target], out, { origin: -1 });
+    if (out.length) { if (!plans.has(target)) plans.set(target, { target, created: false, header: null, rows: [] }); plans.get(target).rows.push(...out); }
     summary.push({ sheet: un, target, created, added, duplicates: dup, ignored_columns: uh.filter(c => c && !th.includes(c)) });
+  }
+  return { summary, plan: [...plans.values()] };
+}
+/* xlsx mode: apply the plan to the workbook bytes */
+function mergeUpload(masterBuf, upBuf, sheetChoice, commit) {
+  const wb = readWb(masterBuf);
+  const { summary, plan } = planUpload(new Map(wb.SheetNames.map(n => [n, aoaOf(wb.Sheets[n])])), upBuf, sheetChoice);
+  if (commit) for (const p of plan) {
+    if (p.created) XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([p.header]), p.target);
+    if (p.rows.length) XLSX.utils.sheet_add_aoa(wb.Sheets[p.target], p.rows, { origin: -1 });
   }
   return { summary, out: commit ? XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) : null };
 }
@@ -346,6 +377,8 @@ module.exports = async function handler(req, res) {
     const u = new URL(req.url, 'http://x');
     const q = Object.fromEntries(u.searchParams);
     const name = q.route || '';
+    if (ON_VERCEL && SECRET === 'dev-secret-change-me') return send(res, { error: 'Vercel pe SESSION_SECRET env var set karo (lambi random string), phir redeploy.' }, 500);
+    if (ON_VERCEL && storageMode() === 'local') return send(res, { error: 'Vercel pe GOOGLE_SHEET_ID, GOOGLE_SERVICE_ACCOUNT aur SESSION_SECRET env vars set karo, phir redeploy.' }, 500);
     if (name === 'login' && req.method === 'POST') {
       const d = JSON.parse((await readBody(req)).toString() || '{}');
       const db = await getDb();
@@ -380,13 +413,24 @@ module.exports = async function handler(req, res) {
       if (!nums.length || nums.some(n => !all.some(r => r._row === n))) return send(res, { error: 'Rows galat hain, page refresh karo' }, 400);
       const changes = E.cleanChanges(d.changes, db0);
       if (!Object.keys(changes).length) return send(res, { error: 'Kuch change nahi hua' }, 400);
-      return send(res, await E.updateSite(site.sheet, site.id, nums, changes, user.email));
+      const done = await E.updateSite(site.sheet, site.id, nums, changes, user.email);
+      return send(res, { ...done, site: R.site(scoped(await getDb(), allow), { sheet: site.sheet, id: site.id }, ctx) });
     }
     if (name === 'upload' && req.method === 'POST') {
       if (!E.can(user, 'upload') || allow) return send(res, { error: 'Upload ke liye upload-right aur sab projects ka access chahiye' }, 403);
       const data = await readBody(req);
       if (!data.length) return send(res, { error: 'file empty' }, 400);
       const dry = q.dry === '1';
+      if (storageMode() === 'sheets') {
+        const sheets = await store.getSheets(true);
+        const { summary, plan } = planUpload(new Map(sheets.map(s => [s.name, s.aoa])), data, q.sheet || 'auto');
+        const added = summary.reduce((a, s) => a + (s.added || 0), 0);
+        if (!dry && added) await storeFacade.transaction(`CRM upload: ${q.name || 'file.xlsx'}`, async tx => {
+          for (const p of plan) tx.append(p.target, p.header, p.rows);
+          tx.audit(user.email, 'Upload', `${q.name || 'file.xlsx'} (+${added} rows) → ${plan.map(p => p.target + (p.created ? ' (new project)' : '') + ': ' + p.rows.length).join(', ')}`);
+        });
+        return send(res, { dry, added, summary });
+      }
       const { summary, out } = mergeUpload(await readMasterBytes(), data, q.sheet || 'auto', !dry);
       const added = summary.reduce((a, s) => a + (s.added || 0), 0);
       if (!dry && added) await writeMasterBytes(out, `CRM upload: ${q.name || 'file.xlsx'} (+${added} rows)`);

@@ -1,34 +1,45 @@
-# ISP CRM — HTML + CSS + JS (Node) | Excel = database
+# ISP CRM (Nexus) — HTML + CSS + JS (Node) | Google Sheet = database
+
+Data ab **Google Sheet** mein rehta hai. Har edit sirf badle hue cell ko likhta hai, poori file kabhi overwrite nahi hoti,
+isliye Vercel pe data erase nahi hota. Excel file ki zaroorat nahi.
+
+## Google Sheet ka structure (ek tab = ek project)
+- Project tab: header row mein `Project Site No.` hona chahiye (column ka order kuch bhi ho sakta hai, naam match hote hain).
+- `Login Creds` tab: `email | Password | Role | Projects | Permissions` (extra columns jaise Notes waise hi rehte hain)
+  - Role: `admin` ya `user`
+  - Projects: `*` (sab) ya `TATA;Burger King` (sirf ye projects)
+  - Permissions: `edit;upload;passwords` ya `none`
+  - Admin ko sab projects aur sab rights milte hain. Max 10 users.
+  - Yeh sab app ke **Admin panel** se bhi manage hota hai.
+- `Audit Log` tab: kisne kya badla (app khud banata hai).
+- Dates text mein `dd/mm/yyyy` rakho.
+
+## Setup (ek baar)
+1. **Google Cloud Console** -> naya project -> *APIs & Services* -> **Google Sheets API** -> Enable.
+2. *IAM & Admin* -> *Service Accounts* -> Create -> us account ke *Keys* -> Add key -> JSON. File download hogi.
+3. JSON mein `client_email` hota hai (xxx@xxx.iam.gserviceaccount.com). Apni Google Sheet kholo -> **Share** ->
+   yeh email **Editor** access ke saath add karo. General access **Restricted** rakho (link wale sabko access mat do, Sheet mein passwords hain).
+4. Sheet ka ID: URL mein `/d/<YE-WALA-HISSA>/edit`.
 
 ## Localhost
     npm install
-    npm start            # http://localhost:3000
-Login: `data/crm.xlsx` ki "Login Creds" sheet, max 10 users. Users ko ab app ke **Admin panel** se manage karo (Role / Projects / Permissions columns apne aap bhar jaate hain).
-Local mode me upload seedha `data/crm.xlsx` me append hota hai.
+    copy .env.example .env       # phir .env mein GOOGLE_SHEET_ID, SESSION_SECRET aur GOOGLE_SERVICE_ACCOUNT_FILE bharo
+    npm start                    # http://localhost:3000
 
-## Vercel (Hobby) via GitHub
-1. Folder GitHub pe push karo (data/crm.xlsx ke saath). Repo PRIVATE rakho (Excel me passwords hain).
-2. Vercel -> Import repo (Framework: Other). Environment variables:
-   - SESSION_SECRET = lambi random string
-   - GITHUB_TOKEN   = fine-grained PAT, sirf is repo pe, Contents: Read & Write
-   - GITHUB_REPO    = username/repo
-   - GITHUB_BRANCH  = main
-3. Deploy. Upload par Excel GitHub me commit hoti hai, data turant reflect hota hai.
-
-## Structure
-    public/index.html, style.css, app.js   -> frontend (vanilla)
-    api/index.js                           -> backend (Vercel serverless function)
-    server.js                              -> localhost server
-    data/crm.xlsx                          -> database (TATA, Sapphire, Login Creds)
+## Vercel
+1. Repo **Private** rakho. `data/crm.xlsx` aur `node_modules` git se hata do (`git rm -r --cached data node_modules`).
+2. Vercel -> Import repo (Framework: Other) -> Environment Variables:
+   - `SESSION_SECRET` = lambi random string
+   - `GOOGLE_SHEET_ID` = Sheet ka ID
+   - `GOOGLE_SERVICE_ACCOUNT` = JSON key ka poora content (ek line)
+   - purane `GITHUB_TOKEN` / `GITHUB_REPO` / `GITHUB_BRANCH` delete kar do
+3. Deploy. Login Sheet ke `Login Creds` se hota hai.
 
 ## Notes
-- Ageing = Plan Expiry Date - aaj ki date (din). Live calculate hota hai, isliye kabhi purana nahi hota.
-  (Excel ke andar chahiye to naye column me: `=IFERROR(DATE(RIGHT(H2,4),MID(H2,4,2),LEFT(H2,2))-TODAY(),"")`)
-- Project Stage: Live = green, Pipeline (Feasibility/New/Installation) = blue, Closure = red (side panel me alag).
-- Excel ka har tab = ek project. Naya tab add karo (Excel me ya Upload se) -> naya project + uski sites apne aap dikhengi.
-- Payments tab: Active connections (closure ke bina) jinka Ageing 1 / 3 / 5 hai.
-- Stage badlo: Site kholo -> "Change stage" -> koi bhi stage (Feasibility / New / Configuration & Installation / Live / Closure). Site ke saare connections ka stage badal jaata hai.
-- Naya payment: connection par "Renew / new payment" -> Payment date, Plan start, Plan expiry (duration se auto) aur Status set karke Save. Payments tab ki har row par bhi "Renew" button hai. "Edit dates & status" se kuch bhi manually badal sakte ho (jaise plan Suspended).
-- Admin panel (sirf admin): 10 users tak, har user ke liye project-wise access aur rights (Edit / Upload Excel / View ISP passwords). Admin ko sab kuch milta hai. Sheet mein Role column nahi hai to pehla user admin maana jaata hai.
-- Har edit / user change "Audit Log" sheet mein (time, user, kya badla) likha jaata hai; Admin panel mein dikhta hai.
-- Edits seedha `data/crm.xlsx` mein save hote hain (Vercel pe GitHub commit), isliye GITHUB_TOKEN wali setup zaroori hai.
+- Ageing = Plan Expiry Date - aaj ki date (din). Live calculate hota hai.
+- Project Stage: Live = green, Pipeline (Feasibility / New / Configuration & Installation) = blue, Closure = red.
+- Naya project: Sheet mein naya tab banao (header ke saath) ya app ke Upload Excel se file daalo -> naya project aur uski sites apne aap dikhengi.
+- Payments tab: Active connections (closure ke bina) jinka Ageing 1 / 3 / 5 hai. Har row par "Renew" button.
+- Site kholo -> "Change stage", "Renew / new payment", "Edit dates & status" (Admin ya edit-right wale users ke liye).
+- Sheet mein haath se edit karoge to app mein 30 second tak mein dikhega.
+- Vercel pe Upload Excel ki file ~4.5 MB se choti honi chahiye; badi file seedha Sheet mein import karo.

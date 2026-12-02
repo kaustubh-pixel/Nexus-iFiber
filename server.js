@@ -2,6 +2,13 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+/* tiny .env loader (no dependency): KEY=value lines, real environment variables win */
+try {
+  for (const line of fs.readFileSync(path.join(__dirname, '.env'), 'utf8').split(/\r?\n/)) {
+    const m = /^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$/.exec(line);
+    if (m && !line.trim().startsWith('#') && !(m[1] in process.env)) process.env[m[1]] = m[2].replace(/^(['"])(.*)\1$/, '$2');
+  }
+} catch {}
 const api = require('./api/index.js');
 
 const PUB = path.join(__dirname, 'public');

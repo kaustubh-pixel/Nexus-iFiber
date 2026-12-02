@@ -1,4 +1,10 @@
 .env
+.vercel
+node_modules/
+.DS_Store
 __pycache__/
 *.pyc
-.vercel
+# data Google Sheet me rehta hai, git me kabhi nahi
+data/*.xlsx
+service-account*.json
+*-key.json
